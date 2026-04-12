@@ -15,6 +15,7 @@ A fast and efficient tool to detect Swagger UI endpoints on web servers. This to
 - ⚡ **XSS Testing**: Optional XSS payload testing on found Swagger UI endpoints with `--xss` flag
 - ⚙️ **Configurable**: Customizable timeout, concurrency, wordlist path, and output options
 - 🎯 **Simple Input**: Just pipe URLs from stdin - no complex setup required
+- ♻️ **Crash-Safe Resume**: Default-on resume with `resume.cfg`; use `--no-resume` to start fresh
 
 ## Installation
 
@@ -25,9 +26,9 @@ go install github.com/rix4uni/goswagger@latest
 
 ### Download Prebuilt Binaries
 ```yaml
-wget https://github.com/rix4uni/goswagger/releases/download/v0.0.1/goswagger-linux-amd64-0.0.1.tgz
-tar -xvzf goswagger-linux-amd64-0.0.1.tgz
-rm -rf goswagger-linux-amd64-0.0.1.tgz
+wget https://github.com/rix4uni/goswagger/releases/download/v0.0.2/goswagger-linux-amd64-0.0.2.tgz
+tar -xvzf goswagger-linux-amd64-0.0.2.tgz
+rm -rf goswagger-linux-amd64-0.0.2.tgz
 mv goswagger ~/go/bin/goswagger
 ```
 
@@ -51,6 +52,7 @@ cd goswagger; go install
 | `--silent` | Silent mode (suppress banner) | `false` |
 | `--version` | Print version and exit | `false` |
 | `--nc` | Disable colored output | `false` |
+| `--no-resume` | Disable resume; start fresh and ignore any existing `resume.cfg` | `false` |
 
 ## Usage Examples
 
@@ -78,6 +80,9 @@ cat subs.txt | goswagger --verbose
 
 # Combine flags
 cat subs.txt | goswagger --xss --concurrent 100 --timeout 60
+
+# Start fresh without resuming
+cat subs.txt | goswagger --no-resume
 ```
 
 ## Swagger UI Detection
@@ -109,6 +114,29 @@ The tool automatically manages the wordlist:
 - Wordlist source: [rix4uni/WordList](https://github.com/rix4uni/WordList)
 - Use `--verbose` flag to see download messages
 - Use `--wordlist` flag to specify a custom wordlist path
+
+## Resume Functionality
+
+Resume is enabled by default when scanning from stdin. Progress is saved after each host to a `resume.cfg` file in the current directory in statistics format:
+
+```
+scanned=300000
+```
+
+If a scan is interrupted (e.g., CTRL+C, terminal closed, system restart), re-run the same command in the same directory to automatically resume. The scanner skips the first `scanned` items and continues.
+
+- To start fresh, use `--no-resume`.
+- On successful completion, `resume.cfg` is deleted automatically.
+
+## Interrupt Handling
+
+The scanner responds immediately to the first CTRL+C:
+
+- Pending tasks are cancelled gracefully
+- Resume statistics are saved before exiting
+- A helpful message is printed indicating how to resume
+
+To resume an interrupted scan, simply run the same command again in the same directory. The scanner will continue from where it left off. The resume file is automatically deleted after successful completion.
 
 ## Output
 

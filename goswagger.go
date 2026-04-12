@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +55,7 @@ func main() {
 	var noColor bool
 	var xss bool
 	var verbose bool
+	var noResume bool
 
 	pflag.IntVar(&timeout, "timeout", 30, "HTTP request timeout in seconds")
 	pflag.IntVar(&concurrent, "concurrent", 50, "Number of concurrent URL scans")
@@ -68,6 +72,7 @@ func main() {
 	pflag.BoolVar(&version, "version", false, "Print the version of the tool and exit")
 	pflag.BoolVar(&noColor, "nc", false, "Disable colored output")
 	pflag.BoolVar(&xss, "xss", false, "Test XSS payloads on found Swagger UI endpoints")
+	pflag.BoolVar(&noResume, "no-resume", false, "Disable resume functionality and start scanning fresh")
 	pflag.BoolVar(&verbose, "verbose", false, "Show verbose output (wordlist download messages)")
 	pflag.Parse()
 
@@ -110,8 +115,57 @@ func main() {
 		return
 	}
 
-	// Process URLs concurrently
-	processURLsConcurrently(urls, wordlist, timeout, concurrent, noColor, xss)
+	// Resume state setup
+	cwd, _ := os.Getwd()
+	resumePath := filepath.Join(cwd, "resume.cfg")
+	start := 0
+	if noResume {
+		_ = deleteResume(resumePath)
+		if !silent {
+			fmt.Fprintln(os.Stderr, "Starting fresh; resume disabled (--no-resume)")
+		}
+	} else {
+		s, _ := loadResume(resumePath)
+		start = s
+		if start > 0 && !silent {
+			fmt.Fprintf(os.Stderr, "Resuming from scanned=%d (skipping %d items)\n", start, start)
+		}
+	}
+
+	// Context and interrupt handling
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	interrupted := false
+	go func() {
+		<-sigCh
+		interrupted = true
+		fmt.Fprintln(os.Stderr, "\nInterrupt received. Cancelling pending tasks and saving progress...")
+		cancel()
+	}()
+
+	// Ensure resume file exists immediately when resume is enabled
+	if !noResume {
+		_ = saveResume(resumePath, start)
+	}
+
+	total := len(urls)
+	if !noResume && start >= total {
+		if !silent {
+			fmt.Fprintln(os.Stderr, "Nothing to do; all items already scanned. Use --no-resume to start over.")
+		}
+		_ = deleteResume(resumePath)
+		return
+	}
+
+	_, nextGlobal := processURLsConcurrently(ctx, urls, wordlist, timeout, concurrent, noColor, xss, resumePath, 0, start)
+	if nextGlobal >= total && !interrupted {
+		_ = deleteResume(resumePath)
+	}
+	if interrupted {
+		fmt.Fprintln(os.Stderr, "Progress saved to resume.cfg. Re-run the same command to resume, or use --no-resume to start over.")
+	}
 }
 
 func getDefaultWordlistPath() (string, error) {
@@ -205,36 +259,85 @@ func readURLsFromStdin() ([]string, error) {
 	return urls, nil
 }
 
-func processURLsConcurrently(urls []string, wordlist []string, timeout int, concurrent int, noColor bool, xss bool) {
-	// Create a channel for URLs
-	urlChan := make(chan string, len(urls))
+type workItem struct {
+	index int
+	value string
+}
 
-	// Create a WaitGroup to wait for all goroutines
+func processURLsConcurrently(ctx context.Context, urls []string, wordlist []string, timeout int, concurrent int, noColor bool, xss bool, resumePath string, base int, startLocal int) (bool, int) {
+	if startLocal >= len(urls) {
+		return true, base + startLocal
+	}
+
+	workCh := make(chan workItem, concurrent)
+	doneCh := make(chan int, concurrent*2)
 	var wg sync.WaitGroup
 
 	// Mutex for thread-safe output and domain tracking
 	var outputMutex sync.Mutex
 	matchedDomains := make(map[string]bool)
 
-	// Start worker goroutines
 	for i := 0; i < concurrent; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for urlStr := range urlChan {
-				testURLWithWordlist(urlStr, wordlist, time.Duration(timeout)*time.Second, noColor, &outputMutex, matchedDomains, xss)
+			for wi := range workCh {
+				if ctx.Err() != nil {
+					return
+				}
+				completed := testURLWithWordlist(ctx, wi.value, wordlist, time.Duration(timeout)*time.Second, noColor, &outputMutex, matchedDomains, xss)
+				if completed {
+					select {
+					case doneCh <- wi.index:
+					case <-ctx.Done():
+						return
+					}
+				}
 			}
 		}()
 	}
 
-	// Send URLs to channel
-	for _, urlStr := range urls {
-		urlChan <- urlStr
-	}
-	close(urlChan)
+	go func() {
+		for i := startLocal; i < len(urls); i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			wi := workItem{index: i, value: urls[i]}
+			select {
+			case workCh <- wi:
+			case <-ctx.Done():
+				close(workCh)
+				return
+			}
+		}
+		close(workCh)
+	}()
 
-	// Wait for all goroutines to complete
+	nextLocal := startLocal
+	pending := make(map[int]struct{})
+	collectorDone := make(chan struct{})
+	go func() {
+		defer close(collectorDone)
+		for idx := range doneCh {
+			pending[idx] = struct{}{}
+			for {
+				if _, ok := pending[nextLocal]; ok {
+					delete(pending, nextLocal)
+					nextLocal++
+					_ = saveResume(resumePath, base+nextLocal)
+				} else {
+					break
+				}
+			}
+		}
+	}()
+
 	wg.Wait()
+	close(doneCh)
+	<-collectorDone
+
+	completedAll := nextLocal >= len(urls)
+	return completedAll, base + nextLocal
 }
 
 func formatFound(noColor bool, url string) string {
@@ -291,7 +394,7 @@ func isSwaggerUI(body string) bool {
 	return false
 }
 
-func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex, matchedDomains map[string]bool, xss bool) {
+func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex, matchedDomains map[string]bool, xss bool) bool {
 	// Normalize base URL
 	baseURL = normalizeURL(baseURL)
 
@@ -302,7 +405,7 @@ func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duratio
 	outputMutex.Lock()
 	if matchedDomains[domain] {
 		outputMutex.Unlock()
-		return // Skip this domain, already found Swagger UI
+		return true // Skip this domain, already found Swagger UI
 	}
 	outputMutex.Unlock()
 
@@ -320,12 +423,15 @@ func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duratio
 		outputMutex.Lock()
 		if matchedDomains[domain] {
 			outputMutex.Unlock()
-			return // Skip remaining wordlist entries
+			return true // Skip remaining wordlist entries
 		}
 		outputMutex.Unlock()
 
 		// Try each protocol
 		for _, protocol := range protocolsToTry {
+			if ctx.Err() != nil {
+				return false
+			}
 			var testURLStr string
 			if protocol != "" {
 				// Construct URL properly
@@ -359,7 +465,17 @@ func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duratio
 			}
 
 			// Make HTTP GET request
-			resp, err := client.Get(testURLStr)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURLStr, nil)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false
+				}
+				if protocol == "https://" {
+					continue
+				}
+				continue
+			}
+			resp, err := client.Do(req)
 			if err != nil {
 				// If https failed, try http
 				if protocol == "https://" {
@@ -398,10 +514,10 @@ func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duratio
 				
 				// If --xss flag is enabled, test XSS payloads
 				if xss {
-					testXSSPayloads(finalURL, timeout, noColor, outputMutex)
+					testXSSPayloads(ctx, finalURL, timeout, noColor, outputMutex)
 				}
-				
-				return // Found Swagger UI for this domain, skip remaining wordlist entries
+                
+				return true // Found Swagger UI for this domain, skip remaining wordlist entries
 			}
 			// Not found - skip silently
 
@@ -415,13 +531,14 @@ func testURLWithWordlist(baseURL string, wordlist []string, timeout time.Duratio
 		outputMutex.Lock()
 		if matchedDomains[domain] {
 			outputMutex.Unlock()
-			return // Skip remaining wordlist entries
+			return true // Skip remaining wordlist entries
 		}
 		outputMutex.Unlock()
 	}
+	return true
 }
 
-func testXSSPayloads(baseURL string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex) {
+func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex) {
 	// Create HTTP client with configurable timeout and allow 1 redirect
 	client := &http.Client{
 		Timeout: timeout,
@@ -447,7 +564,11 @@ func testXSSPayloads(baseURL string, timeout time.Duration, noColor bool, output
 		}
 
 		// Make HTTP GET request
-		resp, err := client.Get(testURL)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			continue // Skip on error
 		}
@@ -473,5 +594,52 @@ func testXSSPayloads(baseURL string, timeout time.Duration, noColor bool, output
 			outputMutex.Unlock()
 		}
 	}
+}
+
+// Resume helpers
+func loadResume(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "scanned=") {
+			val := strings.TrimPrefix(line, "scanned=")
+			n, err := strconv.Atoi(strings.TrimSpace(val))
+			if err == nil && n >= 0 {
+				return n, nil
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func saveResume(path string, scanned int) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	data := []byte(fmt.Sprintf("scanned=%d\n", scanned))
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err == nil {
+		_ = os.Remove(path)
+	}
+	return os.Rename(tmp, path)
+}
+
+func deleteResume(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return os.Remove(path)
+	}
+	return nil
 }
 
