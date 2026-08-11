@@ -32,9 +32,9 @@ go install github.com/rix4uni/goswagger@latest
 
 ### Download Prebuilt Binaries
 ```yaml
-wget https://github.com/rix4uni/goswagger/releases/download/v0.0.3/goswagger-linux-amd64-0.0.3.tgz
-tar -xvzf goswagger-linux-amd64-0.0.3.tgz
-rm -rf goswagger-linux-amd64-0.0.3.tgz
+wget https://github.com/rix4uni/goswagger/releases/download/v0.0.4/goswagger-linux-amd64-0.0.4.tgz
+tar -xvzf goswagger-linux-amd64-0.0.4.tgz
+rm -rf goswagger-linux-amd64-0.0.4.tgz
 mv goswagger ~/go/bin/goswagger
 ```
 
@@ -57,6 +57,7 @@ cd goswagger; go install
 | `--silent` | Silent mode (suppress banner) | `false` |
 | `--version` | Print version and exit | `false` |
 | `--nc` | Disable colored output | `false` |
+| `--vuln` | Only print `VULNERABLE:` lines from pyxss validation (hide `NOT VULNERABLE`) | `false` |
 | `--no-resume` | Disable resume; start fresh and ignore any existing `resume.cfg` | `false` |
 
 ## Usage Examples
@@ -88,6 +89,9 @@ cat subs.txt | goswagger --no-resume
 
 # Found endpoints are automatically validated with pyxss --silent --headless
 echo "http://100.42.179.72:9050/" | goswagger --silent
+
+# Only show confirmed vulnerabilities (hide NOT VULNERABLE lines)
+cat subs.txt | goswagger --vuln
 ```
 
 ## Swagger UI Detection
@@ -118,6 +122,7 @@ After finding Swagger UI endpoints, goswagger automatically pipes the payload UR
   - `VULNERABLE: <url> [Alert text: <alert>]`
   - `NOT VULNERABLE: <url> [No alert found]`
 - The `--nc` flag is forwarded to pyxss as `--no-color`.
+- Use `--vuln` to print only `VULNERABLE:` lines, hiding `NOT VULNERABLE` output.
 - If `pyxss` is not found, goswagger falls back to printing the payload URLs as `FOUND:` lines so you can run the validation manually.
 
 ## Wordlist Management

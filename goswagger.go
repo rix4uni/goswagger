@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +58,7 @@ func main() {
 	var noColor bool
 	var verbose bool
 	var noResume bool
+	var vuln bool
 
 	pflag.IntVar(&timeout, "timeout", 30, "HTTP request timeout in seconds")
 	pflag.IntVar(&concurrent, "concurrent", 50, "Number of concurrent URL scans")
@@ -73,6 +76,7 @@ func main() {
 	pflag.BoolVar(&noColor, "nc", false, "Disable colored output")
 	pflag.BoolVar(&noResume, "no-resume", false, "Disable resume functionality and start scanning fresh")
 	pflag.BoolVar(&verbose, "verbose", false, "Show verbose output (wordlist download messages)")
+	pflag.BoolVar(&vuln, "vuln", false, "Only print VULNERABLE lines from pyxss validation")
 	pflag.Parse()
 
 	if version {
@@ -163,7 +167,7 @@ func main() {
 
 	foundURLs := collector.snapshot()
 	if len(foundURLs) > 0 {
-		runPyxssValidation(foundURLs, noColor)
+		runPyxssValidation(foundURLs, noColor, vuln)
 	}
 
 	if nextGlobal >= total && !interrupted {
@@ -250,12 +254,18 @@ func readWordlist(path string) ([]string, error) {
 
 func readURLsFromStdin() ([]string, error) {
 	var urls []string
+	seen := make(map[string]struct{})
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		urlStr := strings.TrimSpace(scanner.Text())
-		if urlStr != "" {
-			urls = append(urls, urlStr)
+		if urlStr == "" {
+			continue
 		}
+		if _, ok := seen[urlStr]; ok {
+			continue // Skip duplicate URLs
+		}
+		seen[urlStr] = struct{}{}
+		urls = append(urls, urlStr)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -306,6 +316,36 @@ func processURLsConcurrently(ctx context.Context, urls []string, wordlist []stri
 	// Mutex for thread-safe output and domain tracking
 	var outputMutex sync.Mutex
 	matchedDomains := make(map[string]bool)
+	deadDomains := make(map[string]bool)
+
+	// Shared HTTP client: one Transport reused across all workers so TCP/TLS
+	// connections are pooled and kept alive between requests.
+	dialTimeout := time.Duration(timeout) * time.Second
+	if dialTimeout > 10*time.Second {
+		dialTimeout = 10 * time.Second
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        concurrent * 2,
+		MaxIdleConnsPerHost: concurrent,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: dialTimeout,
+		ForceAttemptHTTP2:   true,
+	}
+	client := &http.Client{
+		Timeout: time.Duration(timeout) * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Allow only 1 redirect (len(via) is the number of redirects already followed)
+			if len(via) >= 1 {
+				return http.ErrUseLastResponse
+			}
+			return nil // Follow the first redirect
+		},
+	}
 
 	for i := 0; i < concurrent; i++ {
 		wg.Add(1)
@@ -315,7 +355,7 @@ func processURLsConcurrently(ctx context.Context, urls []string, wordlist []stri
 				if ctx.Err() != nil {
 					return
 				}
-				completed := testURLWithWordlist(ctx, wi.value, wordlist, time.Duration(timeout)*time.Second, &outputMutex, matchedDomains, collector)
+				completed := testURLWithWordlist(ctx, wi.value, wordlist, client, &outputMutex, matchedDomains, deadDomains, collector)
 				if completed {
 					select {
 					case doneCh <- wi.index:
@@ -354,12 +394,17 @@ func processURLsConcurrently(ctx context.Context, urls []string, wordlist []stri
 				if _, ok := pending[nextLocal]; ok {
 					delete(pending, nextLocal)
 					nextLocal++
-					_ = saveResume(resumePath, base+nextLocal)
+					// Avoid a disk write per URL; save every 50 items.
+					if nextLocal%50 == 0 {
+						_ = saveResume(resumePath, base+nextLocal)
+					}
 				} else {
 					break
 				}
 			}
 		}
+		// Final save so interrupted scans keep as much progress as possible.
+		_ = saveResume(resumePath, base+nextLocal)
 	}()
 
 	wg.Wait()
@@ -417,18 +462,18 @@ func isSwaggerUI(body string) bool {
 	return false
 }
 
-func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string, timeout time.Duration, outputMutex *sync.Mutex, matchedDomains map[string]bool, collector *urlCollector) bool {
+func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string, client *http.Client, outputMutex *sync.Mutex, matchedDomains map[string]bool, deadDomains map[string]bool, collector *urlCollector) bool {
 	// Normalize base URL
 	baseURL = normalizeURL(baseURL)
 
 	// Extract domain for tracking
 	domain := extractDomain(baseURL)
 
-	// Check if domain already matched
+	// Check if domain already matched or known to be unreachable
 	outputMutex.Lock()
-	if matchedDomains[domain] {
+	if matchedDomains[domain] || deadDomains[domain] {
 		outputMutex.Unlock()
-		return true // Skip this domain, already found Swagger UI
+		return true // Skip this domain
 	}
 	outputMutex.Unlock()
 
@@ -441,14 +486,17 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 	}
 
 	// Test each wordlist entry
-	for _, wordlistPath := range wordlist {
-		// Check again if domain was matched (another goroutine might have found it)
+	for i, wordlistPath := range wordlist {
+		// Check again if domain was matched or marked dead (another goroutine might have done it)
 		outputMutex.Lock()
-		if matchedDomains[domain] {
+		if matchedDomains[domain] || deadDomains[domain] {
 			outputMutex.Unlock()
 			return true // Skip remaining wordlist entries
 		}
 		outputMutex.Unlock()
+
+		// Track whether any protocol produced a usable response
+		networkFail := len(protocolsToTry) > 0
 
 		// Try each protocol
 		for _, protocol := range protocolsToTry {
@@ -475,49 +523,29 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 				}
 			}
 
-			// Create HTTP client with configurable timeout and allow 1 redirect
-			client := &http.Client{
-				Timeout: timeout,
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					// Allow only 1 redirect (len(via) is the number of redirects already followed)
-					if len(via) >= 1 {
-						return http.ErrUseLastResponse
-					}
-					return nil // Follow the first redirect
-				},
-			}
-
 			// Make HTTP GET request
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURLStr, nil)
 			if err != nil {
 				if ctx.Err() != nil {
 					return false
 				}
-				if protocol == "https://" {
-					continue
-				}
 				continue
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				// If https failed, try http
-				if protocol == "https://" {
-					continue
-				}
-				// Skip errors silently
-				continue // Try next wordlist entry
+				// Network-level failure (refused, timeout, DNS). If https failed, try http.
+				continue
 			}
+			networkFail = false
 
 			// Get final URL after redirect (if any)
 			finalURL := resp.Request.URL.String()
 
-			// Read response body
-			body, err := io.ReadAll(resp.Body)
+			// Read only the leading portion of the body; swagger indicators live
+			// near the top and this avoids downloading huge pages.
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
 			if err != nil {
-				if protocol == "https://" {
-					continue
-				}
 				continue
 			}
 
@@ -532,7 +560,7 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 				outputMutex.Unlock()
 				
 				// Collect XSS payload URLs for pyxss validation
-				testXSSPayloads(ctx, finalURL, timeout, collector)
+				testXSSPayloads(ctx, finalURL, client, collector)
                 
 				return true // Found Swagger UI for this domain, skip remaining wordlist entries
 			}
@@ -544,9 +572,18 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 			}
 		}
 
+		// If even the first wordlist path got no usable response on any protocol,
+		// the host is almost certainly unreachable — skip the rest of the wordlist.
+		if networkFail && i == 0 {
+			outputMutex.Lock()
+			deadDomains[domain] = true
+			outputMutex.Unlock()
+			return true
+		}
+
 		// Check if domain was matched by another goroutine
 		outputMutex.Lock()
-		if matchedDomains[domain] {
+		if matchedDomains[domain] || deadDomains[domain] {
 			outputMutex.Unlock()
 			return true // Skip remaining wordlist entries
 		}
@@ -555,20 +592,8 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 	return true
 }
 
-func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration, collector *urlCollector) {
-	// Create HTTP client with configurable timeout and allow 1 redirect
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// Allow only 1 redirect
-			if len(via) >= 1 {
-				return http.ErrUseLastResponse
-			}
-			return nil // Follow the first redirect
-		},
-	}
-
-	// Test each XSS payload
+func testXSSPayloads(ctx context.Context, baseURL string, client *http.Client, collector *urlCollector) {
+	// Test each XSS payload using the shared client
 	for _, payload := range xssPayloads {
 		// Construct URL with payload
 		var testURL string
@@ -593,8 +618,8 @@ func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration,
 		// Get final URL after redirect (if any)
 		finalURL := resp.Request.URL.String()
 
-		// Read response body
-		body, err := io.ReadAll(resp.Body)
+		// Read only the leading portion of the body
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if err != nil {
 			continue
@@ -611,7 +636,7 @@ func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration,
 	}
 }
 
-func runPyxssValidation(urls []string, noColor bool) {
+func runPyxssValidation(urls []string, noColor bool, vulnOnly bool) {
 	if len(urls) == 0 {
 		return
 	}
@@ -619,8 +644,10 @@ func runPyxssValidation(urls []string, noColor bool) {
 	path, err := exec.LookPath("pyxss")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error: pyxss not found in PATH. Install it from https://github.com/rix4uni/pyxss")
-		for _, u := range urls {
-			fmt.Println(formatFound(noColor, u))
+		if !vulnOnly {
+			for _, u := range urls {
+				fmt.Println(formatFound(noColor, u))
+			}
 		}
 		return
 	}
@@ -636,8 +663,19 @@ func runPyxssValidation(urls []string, noColor bool) {
 		fmt.Fprintf(os.Stderr, "Error creating pyxss stdin: %v\n", err)
 		return
 	}
-	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+
+	var stdout io.Reader
+	if vulnOnly {
+		pipe, err := cmd.StdoutPipe()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating pyxss stdout pipe: %v\n", err)
+			return
+		}
+		stdout = pipe
+	} else {
+		cmd.Stdout = os.Stdout
+	}
 
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error starting pyxss: %v\n", err)
@@ -649,7 +687,24 @@ func runPyxssValidation(urls []string, noColor bool) {
 	}
 	stdin.Close()
 
+	if vulnOnly {
+		filterVulnerable(stdout)
+	}
+
 	_ = cmd.Wait()
+}
+
+var ansiColorRegex = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func filterVulnerable(r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		raw := scanner.Text()
+		clean := ansiColorRegex.ReplaceAllString(strings.TrimSpace(raw), "")
+		if strings.HasPrefix(clean, "VULNERABLE:") {
+			fmt.Println(raw)
+		}
+	}
 }
 
 // Resume helpers
