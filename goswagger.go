@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -36,7 +37,7 @@ var swaggerIndicators = []string{
 	"id=\"swagger-ui\"",
 }
 
-// XSS payloads to test when --xss flag is used
+// XSS payloads to test on found Swagger UI endpoints
 var xssPayloads = []string{
 	"?configUrl=https://raw.githubusercontent.com/rix4uni/swagger-xss/main/swagger.json",
 	"?url=https://raw.githubusercontent.com/rix4uni/swagger-xss/main/swagger.yaml",
@@ -53,7 +54,6 @@ func main() {
 	var silent bool
 	var version bool
 	var noColor bool
-	var xss bool
 	var verbose bool
 	var noResume bool
 
@@ -71,7 +71,6 @@ func main() {
 	pflag.BoolVar(&silent, "silent", false, "Silent mode")
 	pflag.BoolVar(&version, "version", false, "Print the version of the tool and exit")
 	pflag.BoolVar(&noColor, "nc", false, "Disable colored output")
-	pflag.BoolVar(&xss, "xss", false, "Test XSS payloads on found Swagger UI endpoints")
 	pflag.BoolVar(&noResume, "no-resume", false, "Disable resume functionality and start scanning fresh")
 	pflag.BoolVar(&verbose, "verbose", false, "Show verbose output (wordlist download messages)")
 	pflag.Parse()
@@ -159,7 +158,14 @@ func main() {
 		return
 	}
 
-	_, nextGlobal := processURLsConcurrently(ctx, urls, wordlist, timeout, concurrent, noColor, xss, resumePath, 0, start)
+	var collector urlCollector
+	_, nextGlobal := processURLsConcurrently(ctx, urls, wordlist, timeout, concurrent, noColor, resumePath, 0, start, &collector)
+
+	foundURLs := collector.snapshot()
+	if len(foundURLs) > 0 {
+		runPyxssValidation(foundURLs, noColor)
+	}
+
 	if nextGlobal >= total && !interrupted {
 		_ = deleteResume(resumePath)
 	}
@@ -264,7 +270,31 @@ type workItem struct {
 	value string
 }
 
-func processURLsConcurrently(ctx context.Context, urls []string, wordlist []string, timeout int, concurrent int, noColor bool, xss bool, resumePath string, base int, startLocal int) (bool, int) {
+// urlCollector gathers XSS payload URLs found during scanning for pyxss validation.
+type urlCollector struct {
+	mu   sync.Mutex
+	urls []string
+}
+
+func (c *urlCollector) add(u string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.urls = append(c.urls, u)
+	c.mu.Unlock()
+}
+
+func (c *urlCollector) snapshot() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.urls...)
+}
+
+func processURLsConcurrently(ctx context.Context, urls []string, wordlist []string, timeout int, concurrent int, noColor bool, resumePath string, base int, startLocal int, collector *urlCollector) (bool, int) {
 	if startLocal >= len(urls) {
 		return true, base + startLocal
 	}
@@ -285,7 +315,7 @@ func processURLsConcurrently(ctx context.Context, urls []string, wordlist []stri
 				if ctx.Err() != nil {
 					return
 				}
-				completed := testURLWithWordlist(ctx, wi.value, wordlist, time.Duration(timeout)*time.Second, noColor, &outputMutex, matchedDomains, xss)
+				completed := testURLWithWordlist(ctx, wi.value, wordlist, time.Duration(timeout)*time.Second, &outputMutex, matchedDomains, collector)
 				if completed {
 					select {
 					case doneCh <- wi.index:
@@ -347,13 +377,6 @@ func formatFound(noColor bool, url string) string {
 	return fmt.Sprintf("%sFOUND: %s%s", colorRed, url, colorReset)
 }
 
-func formatNotFound(noColor bool, url string) string {
-	if noColor {
-		return fmt.Sprintf("NOT FOUND: %s", url)
-	}
-	return fmt.Sprintf("%sNOT FOUND: %s%s", colorGreen, url, colorReset)
-}
-
 func extractDomain(urlStr string) string {
 	// Normalize URL first
 	if !strings.HasPrefix(urlStr, "http://") && !strings.HasPrefix(urlStr, "https://") {
@@ -394,7 +417,7 @@ func isSwaggerUI(body string) bool {
 	return false
 }
 
-func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex, matchedDomains map[string]bool, xss bool) bool {
+func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string, timeout time.Duration, outputMutex *sync.Mutex, matchedDomains map[string]bool, collector *urlCollector) bool {
 	// Normalize base URL
 	baseURL = normalizeURL(baseURL)
 
@@ -506,16 +529,10 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 				// Found Swagger UI!
 				outputMutex.Lock()
 				matchedDomains[domain] = true // Mark domain as matched
-				// Only print base FOUND line if --xss flag is NOT enabled
-				if !xss {
-					fmt.Println(formatFound(noColor, finalURL))
-				}
 				outputMutex.Unlock()
 				
-				// If --xss flag is enabled, test XSS payloads
-				if xss {
-					testXSSPayloads(ctx, finalURL, timeout, noColor, outputMutex)
-				}
+				// Collect XSS payload URLs for pyxss validation
+				testXSSPayloads(ctx, finalURL, timeout, collector)
                 
 				return true // Found Swagger UI for this domain, skip remaining wordlist entries
 			}
@@ -538,7 +555,7 @@ func testURLWithWordlist(ctx context.Context, baseURL string, wordlist []string,
 	return true
 }
 
-func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration, noColor bool, outputMutex *sync.Mutex) {
+func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration, collector *urlCollector) {
 	// Create HTTP client with configurable timeout and allow 1 redirect
 	client := &http.Client{
 		Timeout: timeout,
@@ -588,12 +605,51 @@ func testXSSPayloads(ctx context.Context, baseURL string, timeout time.Duration,
 		isValidStatus := (statusCode >= 200 && statusCode < 300) || (statusCode >= 300 && statusCode < 400)
 
 		if isValidStatus && isSwaggerUI(string(body)) {
-			// Found Swagger UI with XSS payload!
-			outputMutex.Lock()
-			fmt.Println(formatFound(noColor, finalURL))
-			outputMutex.Unlock()
+			// Found Swagger UI with XSS payload, collect for pyxss validation
+			collector.add(finalURL)
 		}
 	}
+}
+
+func runPyxssValidation(urls []string, noColor bool) {
+	if len(urls) == 0 {
+		return
+	}
+
+	path, err := exec.LookPath("pyxss")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error: pyxss not found in PATH. Install it from https://github.com/rix4uni/pyxss")
+		for _, u := range urls {
+			fmt.Println(formatFound(noColor, u))
+		}
+		return
+	}
+
+	args := []string{"--silent", "--headless"}
+	if noColor {
+		args = append(args, "--no-color")
+	}
+
+	cmd := exec.Command(path, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating pyxss stdin: %v\n", err)
+		return
+	}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error starting pyxss: %v\n", err)
+		return
+	}
+
+	for _, u := range urls {
+		fmt.Fprintln(stdin, u)
+	}
+	stdin.Close()
+
+	_ = cmd.Wait()
 }
 
 // Resume helpers
